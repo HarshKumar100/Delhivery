@@ -1,0 +1,28 @@
+# Environment files
+.env
+.env.local
+.env.*.local
+server/.env
+agent/.env
+client/.env
+
+# Node
+node_modules/
+client/node_modules/
+server/node_modules/
+client/dist/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+agent/.venv/
+agent/venv/
+.pytest_cache/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
