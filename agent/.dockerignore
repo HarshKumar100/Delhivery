@@ -1,0 +1,14 @@
+.env
+.env.*
+node_modules
+dist
+__pycache__
+*.py[cod]
+*$py.class
+.venv
+venv
+.git
+.gitignore
+*.log
+.pytest_cache
+tests

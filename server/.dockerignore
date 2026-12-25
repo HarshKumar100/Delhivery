@@ -1,0 +1,9 @@
+.env
+.env.*
+node_modules
+dist
+__pycache__
+.git
+.gitignore
+*.log
+.pytest_cache

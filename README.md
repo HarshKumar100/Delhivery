@@ -1,4 +1,4 @@
-# 【entity-Delhivery¦canonical_name=Delhivery】 COD NDR Rescue Agent
+# Delhivery COD NDR Rescue Agent
 
 An agent that rescues failed Cash-on-Delivery orders. It polls 【entity-Delhivery¦canonical_name=Delhivery】's TMS for new NDR events on its own, opens a conversation with the customer in their own language and script, resolves the failure, and writes the confirmed outcome back to the TMS. Operations teams watch every conversation in a live console and can take over any chat.
 
