@@ -70,7 +70,34 @@ flowchart LR
 
 ---
 
-## 4. Deployment Topology
+## 4. Data Model (MongoDB Atlas)
+
+1. **`conversations`** (one document per shipment rescue lifecycle)
+   - Identity & Order: `awb` (indexed), `ndr_id`, `ndr_dedupe_key`, `brand`, `cod_amount`, `items`, `customer_name`, `customer_name_norm`, `masked_phone`, `phone_hash` (HMAC-SHA256, indexed), `failure_reason`, `language`, `script`.
+   - Lifecycle & Safety: `status` (`in_progress`, `rescheduled`, `address_updated`, `prepaid_switch`, `rto_confirmed`, `opted_out`, `human_takeover`), `state`, `human_takeover`, `opted_out`, `reminder_sent`, `reminder_count`, `pending_outcome`, `outcome`, `idempotency_keys` (`{action_sig: key}`), `tms_sync_pending`.
+   - Messages: `messages[]` (`sender`, `text`, `time`, `via_voice`, `channel`, `call_sid`, `confidence`).
+   - Voice Scheduling & State: `voice_status` (`scheduled`, `calling`, `completed`, `cancelled`, `not_configured`), `voice_scheduled_at`, `voice_call_claimed`, `voice_idempotency_key`, `voice_state` (`intent`, `step`, `date`, `slot`, `address_line`, `area`, `city`, `pincode`, `pincode_serviceable`, `address_confirmed`, `final_confirmed`), `call_sid`, `call_status`, `call_outcome`, `call_duration`.
+   - SLA Timing: `failed_attempt_at`, `first_contacted_at`, `reach_time_min`, `created_at`, `updated_at`.
+2. **`events`** (per-shipment audit & Ops timeline)
+   - `awb`, `conversation_id`, `event_type` (`ndr_picked_up`, `message_sent`, `customer_replied`, `outcome_confirmed`, `tms_write_started`, `tms_write_succeeded`, `tms_write_failed`, `tms_write_retried`, `tms_write_pending_retry`, `voice_call_scheduled`, `voice_call_initiated`, `opted_out`, `human_takeover`), `details`, `created_at`.
+3. **`ai_calls`** (unit-economics cost tracking — zero PII stored)
+   - `conversation_id`, `awb`, `model`, `purpose`, `input_tokens`, `output_tokens`, `success`, `created_at`.
+4. **`poll_state`** (TMS feed cursor)
+   - `_id: "ndr_feed"`, `resume_page`, `last_polled_at`.
+
+---
+
+## 5. Architecture Trade-Offs
+
+- **TMS Polling + Page-1 Check vs. Webhooks**: Webhooks drop events, so polling every 60s with a saved `resume_page` plus a page-1 check guarantees zero missed NDRs while staying under the 30 req/min limit (throttled at 28 req/min).
+- **Split MERN + FastAPI vs. Single Monolith**: Express serves fast React/Ops queries and MongoDB aggregations, while Python FastAPI owns the AI pipeline, state machines, and Twilio webhooks without blocking Node's event loop.
+- **Python State Machine + Masked LLM vs. Pure Agentic Tool-Calling**: Groq never calls TMS directly and never sees raw phone numbers or street addresses; Python enforces date/Sunday/pincode, `STOP`, no-discount, and voice slot-filling rules deterministically.
+- **Non-Blocking `<2s` Voice `/wait` Redirect vs. Synchronous Twilio Webhook**: TMS `500` retries can take >15s (Twilio's timeout), so `/twilio/voice/respond` offloads processing to a background `asyncio.Task` and polls `/twilio/voice/wait` in `<2s` hops.
+- **In-Memory Background Job Map (`_VOICE_JOBS`) vs. External Redis Queue**: Keeps single-instance EC2 deployment simple with zero extra infra for the pilot; moving to multi-worker Uvicorn in production only requires swapping `_VOICE_JOBS` for Redis.
+
+---
+
+## 6. Deployment Topology
 
 - **EC2 (`3.105.92.30`, `ap-southeast-2`)**: Docker Compose running `caddy` (`:80/:443` with automatic Let's Encrypt TLS via `3-105-92-30.sslip.io`), `server` (`:5000`), and `agent` (`:8000`).
 - **AWS Amplify**: Hosts the React static build (`VITE_API_BASE_URL=https://3-105-92-30.sslip.io`) at `https://main.d3jbvyvabbx74b.amplifyapp.com`.
