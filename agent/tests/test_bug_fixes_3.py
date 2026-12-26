@@ -30,7 +30,16 @@ def test_opening_messages_clean_across_all_reasons_and_languages():
 
 
 @pytest.mark.asyncio
-async def test_address_issue_accepts_capital_kal_subah_bhej_do_and_reschedules():
+async def test_address_issue_accepts_capital_kal_subah_bhej_do_and_reschedules(monkeypatch):
+    from datetime import datetime
+    from app import agent_service
+    from app.validators import IST, resolve_reattempt_date as orig_resolve
+
+    monkeypatch.setattr(
+        agent_service,
+        "resolve_reattempt_date",
+        lambda **kw: orig_resolve(**{**kw, "now_ist": datetime(2026, 12, 29, 10, 0, tzinfo=IST)}),
+    )
     writes = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -68,7 +77,16 @@ async def test_address_issue_accepts_capital_kal_subah_bhej_do_and_reschedules()
 
 
 @pytest.mark.asyncio
-async def test_clock_time_10_baje_and_night_11_baje():
+async def test_clock_time_10_baje_and_night_11_baje(monkeypatch):
+    from datetime import datetime
+    from app import agent_service
+    from app.validators import IST, resolve_reattempt_date as orig_resolve
+
+    monkeypatch.setattr(
+        agent_service,
+        "resolve_reattempt_date",
+        lambda **kw: orig_resolve(**{**kw, "now_ist": datetime(2026, 12, 29, 10, 0, tzinfo=IST)}),
+    )
     writes = []
 
     def handler(request: httpx.Request) -> httpx.Response:

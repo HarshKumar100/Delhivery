@@ -145,4 +145,4 @@ node --check server\src\index.js server\src\routes\conversations.js server\src\r
 npm --prefix client run build
 ```
 
-Latest verified test run: **89 passed, 2 failed** (the 2 failures in `tests/test_bug_fixes_3.py` occur only on Saturdays because `"kal"` resolves to Sunday, which the agent correctly refuses). All **15/15** Twilio voice, state-machine, and auto-call tests pass.
+Latest verified test run: **91 passed** (all mandatory M1–M6, G1/G2, and Twilio voice/auto-call/pincode bonus suites).
