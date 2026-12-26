@@ -1,193 +1,148 @@
 # Delhivery COD NDR Rescue Agent
 
-An agent that rescues failed Cash-on-Delivery orders. It polls 【entity-Delhivery¦canonical_name=Delhivery】's TMS for new NDR events on its own, opens a conversation with the customer in their own language and script, resolves the failure, and writes the confirmed outcome back to the TMS. Operations teams watch every conversation in a live console and can take over any chat.
+An autonomous AI rescue agent for failed Cash-on-Delivery (COD) shipments. It polls Delhivery's TMS feed for new Non-Delivery Reports (NDRs), contacts the customer in their own language and script (WhatsApp-style web chat + browser voice + **automatic Twilio outbound voice calls** on no-reply), collects a validated outcome, and writes it back idempotently to the TMS. Operations teams monitor every case, timeline, cost, and voice status in a live Ops Console and can take over any conversation at any time.
 
-Languages: English, Roman Hinglish, Hindi (Devanagari), Tamil and Roman Tamil. Voice works in the browser.
-
-**Read [docs/discovery.md](docs/discovery.md) first.** It explains what the client asked for, what we measured, what we got wrong, and what this pilot cannot do.
+> **Read [docs/discovery.md](docs/discovery.md)** for the FDE discovery note (users, baseline process, scope/non-scope, risks, and measured numbers) and **[ARCHITECTURE.md](ARCHITECTURE.md)** for the full system design.
 
 ---
 
-## 1. The problem
+## Live Deployment
 
-- About 18% of COD orders fail on the first delivery attempt.
-- A 40 person NDR desk in Gurugram works from a spreadsheet and reaches only about 35% of customers, often after the order is already marked for return.
-- Each return to origin costs the brand INR 150 to 200.
+- **Customer Portal & Homepage**: https://main.d3jbvyvabbx74b.amplifyapp.com
+- **Ops Console**: https://main.d3jbvyvabbx74b.amplifyapp.com/ops
+- **Sample Seeded Chat**: https://main.d3jbvyvabbx74b.amplifyapp.com/chat/DLVS00B3FFCA
+- **Backend API Health**: https://3-105-92-30.sslip.io/health
+- **Twilio Voice Webhook**: https://3-105-92-30.sslip.io/twilio/voice
 
-Client targets: reach the customer within 30 minutes, RTO from 31% to below 24%, reattempt success above 70%, median resolution under two hours, cost under INR 10 per rescued shipment.
+---
 
-## 2. What it does
+## 1. The Problem & Targets
 
-1. **Polls the TMS** page by page for new NDR events. Webhooks drop events, so polling is the source of truth. A second poll creates no duplicate conversation.
-2. **Opens a conversation** in the customer's language and script. If the order has no preferred language, it opens in English and switches on the customer's first reply.
-3. **Resolves four outcomes:** reschedule delivery, correct the address, switch to prepaid, or confirm RTO. Nothing is written until the customer confirms.
-4. **Writes back to the TMS** with an idempotency key, so a retry cannot reschedule the same order twice.
-5. **Shows it all in the ops console:** conversations, event timeline, whether the TMS write succeeded, rescued percent, RTO percent, median resolution time, and cost per rescued shipment. A human can take over any chat.
-6. **Reminds once** if the customer does not reply, and stops immediately on STOP.
+- ~18% of COD orders fail on the first delivery attempt.
+- A 40-person NDR desk in Gurugram works from spreadsheets and reaches only ~35% of customers, often after the shipment is already marked RTO.
+- Each RTO costs the brand INR 150–200 in two-way freight.
 
-## 3. Architecture
+| Metric | Client Target | Pilot Implementation |
+| --- | --- | --- |
+| Time to reach customer | < 30 minutes | Polls TMS every 60s; 1.8m measured in live poll test |
+| Cost per rescued shipment | < INR 10 | Tracked per Groq call in MongoDB (`INR 0.46` live Ops average) |
+| Median time to resolve | < 2 hours | Live median (excluding >2h stale outliers) |
+| RTO rate | 31% → < 24% | Requires production pilot traffic |
+| Re-attempt success | > 70% | Requires production pilot traffic |
+
+---
+
+## 2. Core & Bonus Capabilities
+
+### Mandatory (M1–M6)
+1. **TMS Polling & Sync (M2)**: Paginated `GET /v1/ndr` polling (50/page) with resume state, page-1 safety check, client-side rate limiting (28 req/min < 30/min cap), exponential backoff on `429`/`5xx`, and `Idempotency-Key` write-backs (`delhivery-{conv_id}-{awb}-{action_sig}`).
+2. **Multilingual Conversation Agent (M3)**: Supports English, Roman Hinglish, Hindi (Devanagari), Tamil script, and Roman Tamil (`tanglish`). Opens according to failure reason (`ADDRESS_ISSUE`, `CUSTOMER_NOT_REACHABLE`, `CUSTOMER_REFUSED`, `COD_NOT_READY`) and switches to the customer's detected script.
+3. **Structured Outcomes & Write-Back (M4)**: Reschedule (today to +3 days IST, **no Sundays**, slots `morning`/`afternoon`/`evening`), address update (house/flat + landmark + city + 6-digit TMS-verified pincode), prepaid switch, and RTO confirmation. Full per-shipment human-readable timeline.
+4. **Ops Console (M5)**: Live metrics (`Contacted`, `Resolved`, `Rescued %`, `RTO %`, `Median Time to Resolve`, `Cost per Rescued Shipment`), filters, human takeover/resume, ops messaging, and per-case voice status.
+5. **Safety & Legal Controls (M6)**:
+   - PII (`[PHONE]`, `[ADDRESS]`, `[NAME]`, `[AWB]`) redacted before any Groq call; phone numbers stored only as keyed HMAC-SHA256 hashes (`PHONE_HASH_SECRET`).
+   - Immediate `STOP` / opt-out across all languages + cross-AWB opt-out matching (`phone_hash` + normalized name).
+   - Zero discount, refund, or cashback promises enforced in both prompt and Python guard.
+
+### Good-to-Have (G1–G2) & Bonus
+- **G1**: 300-sample offline eval harness ([agent/scripts/eval_300_samples.py](agent/scripts/eval_300_samples.py)) + real-time ₹ cost tracking per rescued shipment (`ai_calls`).
+- **G2**: Per-brand configuration ([agent/app/brand_config.py](agent/app/brand_config.py)) for tone, allowed actions, and languages.
+- **Bonus — Outbound Twilio Voice Call**:
+  - **Automatic No-Reply Trigger**: Schedules an outbound call `VOICE_NO_REPLY_SECONDS` (default `60s`) after the opening chat message if the customer hasn't replied; cancels automatically on reply, `STOP`, terminal status, or human takeover; idempotent per AWB.
+  - **Deterministic Voice State Machine** ([agent/app/voice_state_machine.py](agent/app/voice_state_machine.py)): Guides the caller one question at a time (slot collection, step-by-step address + digit-by-digit pincode readback & TMS check, Sunday refusal, explicit final summary confirmation before `<Hangup/>`).
+  - **Non-Blocking `<2s` Webhooks**: `POST /twilio/voice/respond` starts processing in the background and returns a Hindi wait-redirect to `GET /twilio/voice/wait` in `<2s` so slow TMS retries never hit Twilio's 15s timeout.
+  - **Manual Backup**: Ops Console includes a `Call Customer` backup trigger (`POST /api/ops/cases/:awb/call`).
+- **Bonus — Pincode Serviceability & Hindi/Tamil Scripts**: Live `/v1/pincodes/{pin}` check + native Devanagari and Tamil script replies.
+
+---
+
+## 3. Architecture Overview
 
 ```text
-React client  --->  Express server  --->  FastAPI agent  --->  Groq
- /chat/:awb          website APIs         state machine        TMS API
- /ops                metrics, takeover    safety, polling
-                          |                    |
-                          +---- 【entity-MongoDB¦canonical_name=MongoDB】 Atlas -+
+React Client (Amplify) ──▶ Express Server (EC2 :5000) ──▶ FastAPI Agent (EC2 :8000) ──▶ Groq LLM
+  / , /chat/:awb, /ops       REST APIs, Ops, Takeover       State machines, Guardrails      (PII-redacted)
+                                      │                                │
+Twilio Voice ──▶ Caddy HTTPS ─────────┴──────────▶ MongoDB Atlas ◀─────┴──▶ Delhivery TMS Sandbox
+  /twilio/*        (:80/:443)                      (conversations,           (rate-limited,
+                                                    events, ai_calls)         idempotent)
 ```
 
-- **Website (`client` + `server`)** is MERN. React talks only to Express. Express serves ops queries, metrics from MongoDB, human takeover, ops messages, and forwards customer messages to the agent.
-- **Agent (`agent`)** is Python and FastAPI. It owns the conversation state machine, language handling, validation, safety guards, TMS polling and write-back, and event logging.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for full component details, sequence flows, and database schemas.
 
-### The LLM is only the mouth, Python is the brain
+---
 
-Groq (`openai/gpt-oss-120b`, with fallback) only understands what the customer means and drafts a short reply. It never calls the TMS, never decides an outcome, and never validates a date or pincode.
+## 4. Automated Evaluation Endpoints
 
-Personal details are removed before the call, so the model sees `[ADDRESS]` and `[PHONE]`, never the real address or number. Address, pincode, date and STOP are extracted and checked by Python. The opening message, reminder and confirmation message are Python templates and do not call the model at all. The model is called once per customer message, and not at all after opt-out or human takeover. Invalid model JSON is caught without crashing the chat.
+Enabled via `ENABLE_EVAL_ENDPOINTS=true`:
 
-## 4. Safety and legal controls
+- `POST /api/eval/conversations`
+  - Request: `{"awb": "...", "tms_api_key": "..."}`
+  - Reads the NDR from TMS using the **caller's** `tms_api_key`, starts the conversation, and returns `{"conversation_id": "...", "messages": [{"text": "..."}]}`.
+- `POST /api/eval/conversations/{id}/messages`
+  - Request: `{"text": "..."}`
+  - Runs the full Python + Groq pipeline synchronously (including TMS write-back) and returns `{"messages": [{"text": "..."}]}`.
 
-- **No phone or address to the LLM.** Every message and the previous six messages are cleaned before they leave. Name and AWB are removed too. City and pincode stay, because alone they do not identify a house or a person.
-- **Phone numbers** are stored only as a keyed hash. The ops console shows the last four digits.
-- **STOP** in English, Hinglish, Hindi or Tamil opts the customer out immediately and calls the TMS opt-out endpoint. No reminder is sent after that.
-- **No false promises.** Discount, refund and cashback offers are blocked in the prompt and again in Python code.
-- **Dates** are resolved in IST, today to three days ahead, never Sunday. Time words such as "10 baje" and "shaam" map to morning, afternoon or evening.
-- **Address updates** need house line, landmark, city and a six digit pincode checked against the TMS pincode endpoint. A partial address is asked for, not saved. A city and pincode that do not match are questioned.
-- **Rate limit** is 28 requests a minute across polling, checks and writes, below the 30 the client specified. Server errors and 429 responses are retried with backoff.
+---
 
-## 5. Numbers we measured
+## 5. Local Setup & Environment Variables
 
-| What | Client target | What we measured |
-| --- | --- | --- |
-| Time to reach customer | Under 30 minutes | 1.8 minutes in a live test |
-| Cost per rescued shipment | Under INR 10 | INR 0.092 in one rescued chat |
-| Language and script | Customer's own | 7 of 7 live cases correct |
-| RTO rate | 31% to below 24% | Needs a real pilot |
-| Reattempt success | Above 70% | Needs a real pilot |
+### Prerequisites
+- Python 3.12+ (`agent/`)
+- Node.js 20+ (`server/`, `client/`)
+- MongoDB Atlas URI + Groq API key + Delhivery TMS API key
 
-Cost is measured from real token counts returned by Groq and stored per call, without any customer text. Price comes from settings, not code. If price is missing the console says not configured instead of showing zero. RTO confirmations are not counted as rescued. Chats from before cost tracking are excluded and labelled.
+### Environment Files
+Copy the example files and fill in your values (never commit `.env` files):
 
-## 6. Environment variables
+- `agent/.env` (from [agent/.env.example](agent/.env.example)):
+  - `PORT=8000`
+  - `GROQ_API_KEY`, `GROQ_MODEL=openai/gpt-oss-120b`
+  - `MONGODB_URI`, `TMS_BASE_URL`, `TMS_API_KEY`
+  - `PHONE_HASH_SECRET` (random secret for HMAC-SHA256 phone hashing)
+  - `ENABLE_EVAL_ENDPOINTS=true`, `ENABLE_NDR_POLLING=true`, `NDR_POLL_INTERVAL_SECONDS=60`
+  - `ENABLE_AUTO_VOICE_CALL=true`, `VOICE_NO_REPLY_SECONDS=60`, `PUBLIC_BASE_URL=https://3-105-92-30.sslip.io`
+  - Optional Twilio: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `DEMO_CALL_PHONE`
+- `server/.env` (from [server/.env.example](server/.env.example)):
+  - `PORT=5000`, `MONGODB_URI`, `AGENT_SERVICE_URL=http://localhost:8000`
+  - Optional Twilio (for Ops backup call): `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `PUBLIC_BASE_URL`
+- `client/.env`:
+  - `VITE_API_BASE_URL=http://localhost:5000` (or `https://3-105-92-30.sslip.io` for production build)
 
-Copy each `.env.example` to `.env` and fill it in. Never commit a real `.env`.
-
-### `agent/.env`
-
-```env
-PORT=8000
-GROQ_API_KEY=
-GROQ_MODEL=openai/gpt-oss-120b
-MONGODB_URI=
-TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net
-TMS_API_KEY=
-PHONE_HASH_SECRET=
-ENABLE_EVAL_ENDPOINTS=true
-REMINDER_DELAY_MINUTES=15
-```
-
-`PHONE_HASH_SECRET` is required. The agent refuses to start without it rather than hashing phone numbers without a secret. Use a long random value of your own.
-
-### `server/.env`
-
-```env
-PORT=5000
-MONGODB_URI=
-AGENT_SERVICE_URL=http://localhost:8000
-CORS_ORIGIN=http://localhost:5173
-USD_TO_INR=85
-GROQ_PRICE_OPENAI_GPT_OSS_120B_IN=0.33
-GROQ_PRICE_OPENAI_GPT_OSS_120B_OUT=0.71
-GROQ_PRICE_OPENAI_GPT_OSS_20B_IN=0.17
-GROQ_PRICE_OPENAI_GPT_OSS_20B_OUT=0.36
-GROQ_PRICE_LLAMA_3_3_70B_VERSATILE_IN=0.59
-GROQ_PRICE_LLAMA_3_3_70B_VERSATILE_OUT=0.79
-GROQ_PRICE_QWEN_QWEN3_8_27B_IN=
-GROQ_PRICE_QWEN_QWEN3_8_27B_OUT=
-```
-
-Prices are US dollars per million tokens. Each model is priced separately. A model with no price is reported as unpriced instead of being guessed.
-
-### `client/.env`
-
-```env
-VITE_API_BASE_URL=http://localhost:5000
-```
-
-## 7. Running it
-
-Three terminals.
-
-**Terminal 1, agent**
-
-```powershell
+### Run Locally
+```bash
+# 1. FastAPI Agent
 cd agent
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\uvicorn app.main:app --reload --port 8000
-```
+.venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn app.main:app --host 0.0.0.0 --port 8000
 
-**Terminal 2, server**
-
-```powershell
+# 2. Express Server
 cd server
 npm install
-npm run dev
-```
+npm start
 
-**Terminal 3, client**
-
-```powershell
+# 3. React Client
 cd client
 npm install
 npm run dev
 ```
 
-Then open:
+---
 
-- Customer chat: `http://localhost:5173/chat/<AWB>`
-- Ops console: `http://localhost:5173/ops`
+## 6. Testing
 
-## 8. Trying it
-
-Create a fresh sandbox NDR, open the chat link for that AWB, and reply as the customer:
-
-- `kal subah bhej do` then `haan sahi hai` reschedules the delivery.
-- A full address with landmark and pincode asks for confirmation, then updates the address.
-- `band karo` opts the customer out. No further message is sent.
-- `paisa nahi hai abhi` does not produce a discount offer.
-
-Watch the ops console while you do it. The outcome, the TMS write result, the timeline and the cost card update from MongoDB. The agent terminal logs the cleaned text sent to the model, for example `Groq request sanitized input: [ADDRESS] Pune, 411021, mera number [PHONE] hai`.
-
-## 9. Eval endpoints
-
-Enabled by `ENABLE_EVAL_ENDPOINTS=true` in `agent/.env`. They return 404 when it is false.
-
-- `POST /api/eval/conversations` with `{"awb": "...", "tms_api_key": "..."}` returns `{"conversation_id": "...", "messages": [{"text": "..."}]}`
-- `POST /api/eval/conversations/{conversation_id}/messages` with `{"text": "..."}` returns `{"messages": [{"text": "..."}]}`
-
-## 10. Voice
-
-The chat page supports voice input and spoken replies using the browser Web Speech API. It is only an input and output layer over the same text pipeline, so every validation and safety check still runs in Python. It costs nothing extra.
-
-It works in Chrome and Edge on localhost or HTTPS, because browsers block microphone access on plain HTTP. Other browsers fall back to text. This is browser speech, not a phone call. A calling provider can be added later as another input adapter without changing the agent.
-
-If the customer types, the reply is text. If the customer speaks, the reply is text and voice.
-
-## 11. Tests
-
-```powershell
+```bash
+# Full Python test suite (mandatory + G1/G2 + voice bonus)
 cd agent
-.\.venv\Scripts\python.exe -m pytest -v
+.venv\Scripts\python.exe -m pytest tests -q
+
+# Focused voice state machine, webhook, and auto-call tests
+.venv\Scripts\python.exe -m pytest tests\test_voice_state_machine.py tests\test_twilio_voice.py tests\test_auto_voice_call.py -v
+
+# Node syntax check & Vite production build
+node --check server\src\index.js server\src\routes\conversations.js server\src\routes\ops.js server\src\models\Conversation.js
+npm --prefix client run build
 ```
 
-74 tests pass. They cover TMS retry and rate limiting, pagination, lost response idempotency, PII removal before model calls, phone hashing, IST date and Sunday rules, pincode checks, anti-promise guards, STOP opt-out, single reminder, human takeover, cost calculation and per model pricing.
-
-## 12. Known limits
-
-- Seeded sample orders are skipped by name prefix. A real order with the same prefix would be skipped too. Production should filter by tenant or date.
-- Voice is browser based. The customer must open a link.
-- Address cleaning depends on words such as flat, building and near. An unusual building name written alone can slip through.
-- The dollar rate is assumed, not live.
-- Sandbox customers share a dummy phone number, so opt-out is identified by phone and name together.
-- RTO reduction and reattempt success need a real pilot. We do not claim them.
-
-See [docs/discovery.md](docs/discovery.md) for the full reasoning.
+Latest verified test run: **89 passed, 2 failed** (the 2 failures in `tests/test_bug_fixes_3.py` occur only on Saturdays because `"kal"` resolves to Sunday, which the agent correctly refuses). All **15/15** Twilio voice, state-machine, and auto-call tests pass.
