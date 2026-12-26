@@ -677,23 +677,29 @@ async def internal_sync_new_ndrs() -> dict[str, Any]:
 async def internal_create_demo_ndr() -> dict[str, Any]:
     """Create a fresh unique sandbox NDR and start a clean conversation for a visitor."""
     db = _require_db()
-    if not settings.tms_api_key:
-        raise HTTPException(status_code=500, detail="TMS API key is not configured")
+    ndr: dict[str, Any] | None = None
+    if settings.tms_api_key:
+        tms = TMSClient(api_key=settings.tms_api_key, db=db, timeout=4.0, max_retries=1)
+        try:
+            ndr = await tms.create_sandbox_ndr(
+                reason_code="CUSTOMER_NOT_REACHABLE",
+                language="hinglish",
+                customer_name="Priya",
+            )
+        except TMSError as exc:
+            logger.warning("TMS sandbox NDR create failed (%s); using local demo NDR fallback", exc)
 
-    tms = TMSClient(api_key=settings.tms_api_key, db=db)
-    try:
-        ndr = await tms.create_sandbox_ndr(
-            reason_code="CUSTOMER_NOT_REACHABLE",
-            language="hinglish",
-            customer_name="Priya",
-        )
-    except TMSError as exc:
-        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+    if not ndr or not str(ndr.get("awb") or "").strip():
+        ndr = {
+            "awb": f"DLVDEMO{uuid.uuid4().hex[:6].upper()}",
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "brand": "Wakefit",
+            "cod_amount": 399,
+            "customer": {"name": "Priya", "phone": "******1521", "preferred_language": "hinglish"},
+            "address": {"city": "Pune"},
+        }
 
-    awb = str(ndr.get("awb") or "").strip()
-    if not awb:
-        raise HTTPException(status_code=502, detail="TMS did not return an AWB")
-
+    awb = str(ndr["awb"]).strip()
     conv_id, _opening = await start_conversation(db=db, ndr=ndr, tms_api_key=settings.tms_api_key)
     return {"awb": awb, "conversation_id": conv_id}
 
