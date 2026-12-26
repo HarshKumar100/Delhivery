@@ -30,6 +30,11 @@ export async function syncNewNdrs() {
   return data;
 }
 
+export async function createDemoConversation() {
+  const { data } = await api.post("/api/conversations/demo");
+  return data;
+}
+
 export async function fetchConversationById(id) {
   const { data } = await api.get(`/api/conversations/${id}`);
   return data;
@@ -52,5 +57,10 @@ export async function releaseToAI(id) {
 
 export async function sendOpsMessage(id, text) {
   const { data } = await api.post(`/api/conversations/${id}/ops-message`, { text });
+  return data;
+}
+
+export async function triggerVoiceCall(awb, phone) {
+  const { data } = await api.post(`/api/ops/cases/${encodeURIComponent(awb)}/call`, { phone });
   return data;
 }

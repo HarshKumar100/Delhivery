@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import {
   CheckCheck,
+  Loader2,
+  MessageSquarePlus,
   Mic,
   MicOff,
   Package,
@@ -11,7 +13,9 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { fetchConversationByAwb, sendCustomerMessage } from "../api/client";
+import { createDemoConversation, fetchConversationByAwb, sendCustomerMessage } from "../api/client";
+
+const DEMO_AWB_STORAGE_KEY = "delhivery_demo_awb";
 
 const SpeechRecognitionAPI =
   typeof window !== "undefined"
@@ -55,11 +59,13 @@ function TypingBubble() {
 
 export default function CustomerChat() {
   const { awb } = useParams();
+  const navigate = useNavigate();
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [creatingNew, setCreatingNew] = useState(false);
   const [error, setError] = useState("");
 
   // Voice states: idle | listening | processing | speaking
@@ -197,12 +203,44 @@ export default function CustomerChat() {
       setError("");
     } catch (err) {
       if (!silent) {
+        const isSavedDemo = localStorage.getItem(DEMO_AWB_STORAGE_KEY) === awb;
+        const status = err.response?.status;
+        if (isSavedDemo && (status === 404 || status === 400 || status === 502)) {
+          try {
+            const fresh = await createDemoConversation();
+            if (fresh?.awb) {
+              localStorage.setItem(DEMO_AWB_STORAGE_KEY, fresh.awb);
+              navigate(`/chat/${fresh.awb}`, { replace: true });
+              return;
+            }
+          } catch {
+            // Fall through to error display only if replacement creation also fails
+          }
+        }
         setConversation(null);
         setMessages([]);
         setError(err.response?.data?.error || "Could not load delivery chat.");
       }
     } finally {
       if (!silent) setLoading(false);
+    }
+  };
+
+  const handleNewChat = async () => {
+    if (creatingNew) return;
+    setCreatingNew(true);
+    stopSpeaking();
+    localStorage.removeItem(DEMO_AWB_STORAGE_KEY);
+    try {
+      const fresh = await createDemoConversation();
+      if (fresh?.awb) {
+        localStorage.setItem(DEMO_AWB_STORAGE_KEY, fresh.awb);
+        navigate(`/chat/${fresh.awb}`);
+      }
+    } catch {
+      setError("Could not start a new chat. Please retry.");
+    } finally {
+      setCreatingNew(false);
     }
   };
 
@@ -431,6 +469,20 @@ export default function CustomerChat() {
                 Stop
               </button>
             )}
+            <button
+              type="button"
+              onClick={handleNewChat}
+              disabled={creatingNew}
+              className="inline-flex items-center gap-1 text-[11px] font-medium bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white px-2.5 py-1 rounded-full transition-colors cursor-pointer"
+              title="Start a fresh order chat"
+            >
+              {creatingNew ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <MessageSquarePlus className="w-3 h-3" />
+              )}
+              New Chat
+            </button>
             <button
               type="button"
               onClick={() => {

@@ -1,73 +1,93 @@
 import { useEffect, useState } from "react";
 import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
-import { ArrowUpRight, Menu } from "lucide-react";
-import { fetchConversations, syncNewNdrs } from "./api/client";
+import { ArrowUpRight, Loader2, Menu, RefreshCw } from "lucide-react";
+import { createDemoConversation } from "./api/client";
 import CustomerChat from "./pages/CustomerChat.jsx";
 import OpsConsole from "./pages/OpsConsole.jsx";
 
-function LatestChatRedirect() {
-  const navigate = useNavigate();
+const DEMO_AWB_STORAGE_KEY = "delhivery_demo_awb";
 
-  useEffect(() => {
-    let active = true;
-    // Fire sync in background without blocking navigation
-    syncNewNdrs().catch(() => {});
-    fetchConversations()
-      .then((convData) => {
-        if (!active) return;
-        const list = convData?.conversations || [];
-        const latestOpen = list.find((c) => c.status === "in_progress") || list[0];
-        const targetAwb = latestOpen?.awb || "DLVSB008E5B7";
-        navigate(`/chat/${targetAwb}`, { replace: true });
+function FreshChatRedirect() {
+  const navigate = useNavigate();
+  const [error, setError] = useState("");
+
+  const startFresh = () => {
+    const savedAwb = localStorage.getItem(DEMO_AWB_STORAGE_KEY);
+    if (savedAwb) {
+      navigate(`/chat/${savedAwb}`, { replace: true });
+      return;
+    }
+    setError("");
+    createDemoConversation()
+      .then((res) => {
+        if (res?.awb) {
+          localStorage.setItem(DEMO_AWB_STORAGE_KEY, res.awb);
+          navigate(`/chat/${res.awb}`, { replace: true });
+        } else {
+          setError("Could not create a fresh chat. Please retry.");
+        }
       })
       .catch(() => {
-        if (active) navigate("/chat/DLVSB008E5B7", { replace: true });
+        setError("Could not create a fresh chat. Please retry.");
       });
-    return () => {
-      active = false;
-    };
-  }, [navigate]);
+  };
+
+  useEffect(() => {
+    startFresh();
+  }, []);
+
+  if (error) {
+    return (
+      <div className="min-h-screen bg-black text-white flex flex-col items-center justify-center p-6 text-center">
+        <p className="text-sm text-red-300 mb-4">{error}</p>
+        <button
+          onClick={startFresh}
+          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#d9f93d] hover:bg-[#c8ea2b] text-black text-sm font-semibold transition-colors"
+        >
+          <RefreshCw className="w-4 h-4" />
+          Retry
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-black flex items-center justify-center text-sm text-zinc-400">
-      Opening latest order chat...
+    <div className="min-h-screen bg-black flex items-center justify-center gap-2 text-sm text-zinc-400">
+      <Loader2 className="w-4 h-4 animate-spin" />
+      Opening fresh order chat...
     </div>
   );
 }
 
 function HomePage() {
-  const [chatPath, setChatPath] = useState("/chat");
+  const navigate = useNavigate();
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState("");
 
-  useEffect(() => {
-    let active = true;
+  const handleStartLiveChat = async () => {
+    if (creating) return;
+    const savedAwb = localStorage.getItem(DEMO_AWB_STORAGE_KEY);
+    if (savedAwb) {
+      navigate(`/chat/${savedAwb}`);
+      return;
+    }
+    setCreating(true);
+    setError("");
+    try {
+      const res = await createDemoConversation();
+      if (res?.awb) {
+        localStorage.setItem(DEMO_AWB_STORAGE_KEY, res.awb);
+        navigate(`/chat/${res.awb}`);
+        return;
+      }
+      setError("Could not start a fresh chat. Please retry.");
+    } catch {
+      setError("Could not start a fresh chat. Please retry.");
+    } finally {
+      setCreating(false);
+    }
+  };
 
-    const refreshLatest = () => {
-      syncNewNdrs()
-        .then((res) => {
-          if (active && res?.latest_awb) {
-            setChatPath(`/chat/${res.latest_awb}`);
-            return;
-          }
-          return fetchConversations().then((data) => {
-            if (!active) return;
-            const list = data?.conversations || [];
-            const latestOpen = list.find((c) => c.status === "in_progress") || list[0];
-            if (latestOpen?.awb) setChatPath(`/chat/${latestOpen.awb}`);
-          });
-        })
-        .catch(() => {});
-    };
-
-    refreshLatest();
-    window.addEventListener("focus", refreshLatest);
-    const timer = setInterval(refreshLatest, 5000);
-
-    return () => {
-      active = false;
-      window.removeEventListener("focus", refreshLatest);
-      clearInterval(timer);
-    };
-  }, []);
   return (
     <div className="min-h-screen bg-black text-white relative overflow-hidden flex flex-col justify-between select-none">
       {/* Centered Portrait Image (mix-blend-lighten makes black edges transparent so text shows right up to the visor/shoulders) */}
@@ -115,15 +135,25 @@ function HomePage() {
       </header>
 
       {/* Centered CTAs on Screen */}
-      <div className="absolute inset-0 z-30 flex items-center justify-center pt-28 sm:pt-36 pointer-events-none">
+      <div className="absolute inset-0 z-30 flex flex-col items-center justify-center pt-28 sm:pt-36 pointer-events-none">
         <div className="pointer-events-auto flex items-center justify-center gap-4">
-          <Link
-            to={chatPath}
-            className="inline-flex items-center gap-2 px-7 py-3.5 rounded-lg border border-white/25 bg-black/70 backdrop-blur-sm hover:bg-white/10 text-white text-sm sm:text-base font-semibold transition-colors"
+          <button
+            onClick={handleStartLiveChat}
+            disabled={creating}
+            className="inline-flex items-center gap-2 px-7 py-3.5 rounded-lg border border-white/25 bg-black/70 backdrop-blur-sm hover:bg-white/10 disabled:opacity-70 text-white text-sm sm:text-base font-semibold transition-colors cursor-pointer"
           >
-            Customer Chat
-            <ArrowUpRight className="w-4 h-4" />
-          </Link>
+            {creating ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Starting Chat...
+              </>
+            ) : (
+              <>
+                Customer Chat
+                <ArrowUpRight className="w-4 h-4" />
+              </>
+            )}
+          </button>
           <Link
             to="/ops"
             className="inline-flex items-center gap-2 px-7 py-3.5 rounded-lg bg-[#d9f93d] hover:bg-[#c8ea2b] text-black text-sm sm:text-base font-semibold transition-colors shadow-lg"
@@ -132,6 +162,18 @@ function HomePage() {
             <ArrowUpRight className="w-4 h-4" />
           </Link>
         </div>
+
+        {error && (
+          <div className="pointer-events-auto mt-3 px-4 py-2 rounded-lg bg-red-950/90 border border-red-500/40 text-xs text-red-200 flex items-center gap-3">
+            <span>{error}</span>
+            <button
+              onClick={handleStartLiveChat}
+              className="px-2.5 py-1 rounded bg-red-500/20 hover:bg-red-500/30 font-semibold"
+            >
+              Retry
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Bottom Copy */}
@@ -150,7 +192,7 @@ export default function App() {
     <Routes>
       <Route path="/" element={<HomePage />} />
       <Route path="/ops" element={<OpsConsole />} />
-      <Route path="/chat" element={<LatestChatRedirect />} />
+      <Route path="/chat" element={<FreshChatRedirect />} />
       <Route path="/chat/:awb" element={<CustomerChat />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

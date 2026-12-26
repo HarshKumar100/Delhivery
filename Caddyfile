@@ -1,0 +1,11 @@
+{$SSLIP_DOMAIN} {
+	handle /api/eval/* {
+		reverse_proxy agent:8000
+	}
+	handle /twilio/* {
+		reverse_proxy agent:8000
+	}
+	handle {
+		reverse_proxy server:5000
+	}
+}

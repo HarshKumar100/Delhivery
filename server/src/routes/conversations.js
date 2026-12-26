@@ -24,8 +24,24 @@ function sanitizeConversation(doc) {
   if (!doc) return null;
   const obj = typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
   delete obj.tms_api_key;
+  delete obj.voice_call_phone;
   return obj;
 }
+
+// POST /api/conversations/demo (creates a brand-new unique sandbox NDR for each visitor)
+router.post("/demo", async (_req, res) => {
+  try {
+    const resp = await axios.post(
+      `${AGENT_SERVICE_URL}/internal/sandbox/ndr`,
+      {},
+      { timeout: AGENT_TIMEOUT_MS }
+    );
+    res.status(201).json(resp.data);
+  } catch (err) {
+    console.error("[server:conversations] Demo NDR error:", err.message);
+    res.status(502).json({ error: "Could not start a fresh demo chat. Please retry." });
+  }
+});
 
 // POST /api/conversations/sync (sync newly created sandbox NDRs from TMS via FastAPI)
 router.post("/sync", async (_req, res) => {
@@ -51,7 +67,7 @@ router.get("/", async (req, res) => {
     }
 
     const conversations = await Conversation.find(filter)
-      .select("-tms_api_key")
+      .select("-tms_api_key -voice_call_phone")
       .sort({ updated_at: -1 })
       .limit(200)
       .lean();
@@ -182,6 +198,9 @@ router.post("/:id/takeover", async (req, res) => {
         $set: {
           human_takeover: true,
           status: "human_takeover",
+          voice_status: "cancelled",
+          voice_cancelled_reason: "human_takeover",
+          voice_scheduled_at: null,
           updated_at: new Date(),
         },
       },

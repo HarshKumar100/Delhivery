@@ -1,0 +1,53 @@
+services:
+  agent:
+    build:
+      context: ./agent
+    restart: unless-stopped
+    env_file:
+      - ./agent/.env
+    environment:
+      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID:-}
+      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN:-}
+      - TWILIO_FROM_NUMBER=${TWILIO_FROM_NUMBER:-}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-https://3-105-92-30.sslip.io}
+      - VOICE_NO_REPLY_SECONDS=${VOICE_NO_REPLY_SECONDS:-60}
+      - DEMO_CALL_PHONE=${DEMO_CALL_PHONE:-}
+      - ENABLE_AUTO_VOICE_CALL=${ENABLE_AUTO_VOICE_CALL:-true}
+    expose:
+      - "8000"
+
+  server:
+    build:
+      context: ./server
+    restart: unless-stopped
+    env_file:
+      - ./server/.env
+    environment:
+      - AGENT_SERVICE_URL=http://agent:8000
+      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID:-}
+      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN:-}
+      - TWILIO_FROM_NUMBER=${TWILIO_FROM_NUMBER:-}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+    expose:
+      - "5000"
+    depends_on:
+      - agent
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - SSLIP_DOMAIN=${SSLIP_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - server
+
+volumes:
+  caddy_data:
+  caddy_config:

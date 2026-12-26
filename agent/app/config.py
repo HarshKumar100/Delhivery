@@ -13,6 +13,13 @@ class Settings(BaseSettings):
     enable_ndr_polling: bool = False
     ndr_poll_interval_seconds: int = 60
     phone_hash_secret: str = ""
+    enable_auto_voice_call: bool = True
+    voice_no_reply_seconds: int = 60
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_from_number: str = ""
+    public_base_url: str = "https://3-105-92-30.sslip.io"
+    demo_call_phone: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

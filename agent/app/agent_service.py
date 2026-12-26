@@ -1,15 +1,21 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from bson import ObjectId
 from groq import AsyncGroq
 
+from app.brand_config import get_brand_config
 from app.config import settings
 from app.db import build_ai_call_doc, build_conversation_doc, build_event_doc, utc_now
 from app.tms_client import TMSClient, TMSError
+from app.twilio_voice import (
+    is_twilio_configured,
+    normalize_e164_phone,
+    place_twilio_outbound_call,
+)
 from app.validators import (
     asks_for_known_info,
     check_locality_pincode_mismatch,
@@ -24,6 +30,7 @@ from app.validators import (
     format_human_date,
     format_human_slot,
     hash_phone,
+    is_asking_discount_message,
     is_confirmation_no,
     is_confirmation_yes,
     is_not_ordered_message,
@@ -408,10 +415,13 @@ async def _extract_with_llm(
     today_ist = datetime.now(IST).strftime("%Y-%m-%d (%A)")
     script_rule = SCRIPT_INSTRUCTIONS.get((language, script), SCRIPT_INSTRUCTIONS[("en", "roman")])
     pending_action = (conv.get("pending_outcome") or {}).get("action")
+    brand_cfg = get_brand_config(conv.get("brand"))
     context_summary = (
         f"Today_IST: {today_ist}, "
         f"Reason: {conv.get('failure_reason')}, "
         f"Brand: {conv.get('brand')}, "
+        f"BrandTone: {brand_cfg['tone']} ({brand_cfg['tone_instruction']}), "
+        f"AllowedActions: {','.join(brand_cfg['allowed_actions'])}, "
         f"COD_Amount: {conv.get('cod_amount')}, "
         f"State: {conv.get('state')}, "
         f"PendingAction: {pending_action}, "
@@ -483,6 +493,34 @@ async def _extract_with_llm(
     }
 
 
+_ACTION_TO_STATUS = {
+    "reattempt": "rescheduled",
+    "address_update": "address_updated",
+    "prepaid_switch": "prepaid_switch",
+    "rto": "rto_confirmed",
+}
+
+
+async def _retry_tms_write_background(
+    *,
+    db: Any,
+    conv_id: str,
+    awb: str,
+    outcome: dict[str, Any],
+    tms_api_key: str = "",
+) -> None:
+    """Retry failed voice-path TMS write in background after confirming to customer."""
+    try:
+        tms = TMSClient(api_key=tms_api_key, db=db) if tms_api_key else get_shared_tms_client(db=db)
+        await _execute_tms_write(db=db, tms=tms, conv_id=conv_id, awb=awb, outcome=outcome)
+        await db["conversations"].update_one(
+            {"_id": _oid(conv_id)},
+            {"$set": {"tms_sync_pending": False, "updated_at": utc_now()}},
+        )
+    except Exception as exc:
+        logger.warning("Background TMS sync retry failed for %s: %s", awb, exc)
+
+
 async def start_conversation(
     *,
     db: Any,
@@ -530,11 +568,28 @@ async def start_conversation(
     if (ndr.get("address") or {}).get("city"):
         doc["default_city"] = ndr["address"]["city"]
 
+    voice_phone = normalize_e164_phone(customer.get("phone"))
+    if not voice_phone and settings.demo_call_phone:
+        voice_phone = normalize_e164_phone(settings.demo_call_phone)
+    if voice_phone and int(settings.voice_no_reply_seconds or 0) > 0:
+        doc["voice_call_phone"] = voice_phone
+        doc["voice_scheduled_at"] = now + timedelta(seconds=int(settings.voice_no_reply_seconds))
+        doc["voice_status"] = "scheduled" if is_twilio_configured() else "not_configured"
+
     opening = opening_message_for_ndr(ndr, pref_lang)
     doc["messages"].append({"sender": "agent", "text": opening, "time": now})
 
     result = await db["conversations"].insert_one(doc)
     conv_id = str(result.inserted_id)
+
+    if doc.get("voice_status") == "scheduled":
+        await log_event(
+            db,
+            awb=awb,
+            conversation_id=conv_id,
+            event_type="voice_call_scheduled",
+            details={"delay_seconds": int(settings.voice_no_reply_seconds)},
+        )
 
     if picked_up_by_poll:
         await log_event(
@@ -688,11 +743,16 @@ async def handle_customer_message(
     msg_doc: dict[str, Any] = {"sender": "customer", "text": customer_text, "time": now}
     if via_voice:
         msg_doc["via_voice"] = True
+    set_on_reply: dict[str, Any] = {"updated_at": now}
+    if not via_voice and conv.get("voice_status") == "scheduled" and not conv.get("voice_call_claimed"):
+        set_on_reply["voice_status"] = "cancelled"
+        set_on_reply["voice_cancelled_reason"] = "customer_replied"
+        set_on_reply["voice_scheduled_at"] = None
     await db["conversations"].update_one(
         {"_id": _oid(conversation_id)},
         {
             "$push": {"messages": msg_doc},
-            "$set": {"updated_at": now},
+            "$set": set_on_reply,
         },
     )
     await log_event(db, awb=awb, conversation_id=conversation_id, event_type="customer_replied", details={"length": len(customer_text), "via_voice": via_voice})
@@ -731,7 +791,15 @@ async def handle_customer_message(
             {"_id": _oid(conversation_id)},
             {
                 "$push": {"messages": {"sender": "agent", "text": reply, "time": utc_now()}},
-                "$set": {"opted_out": True, "status": "opted_out", "state": "opted_out", "language": language, "script": script, "updated_at": utc_now()},
+                "$set": {
+                    "opted_out": True,
+                    "status": "opted_out",
+                    "state": "opted_out",
+                    "language": language,
+                    "script": script,
+                    "updated_at": utc_now(),
+                    **({"voice_status": "cancelled", "voice_cancelled_reason": "opted_out", "voice_scheduled_at": None} if conv.get("voice_status") == "scheduled" else {}),
+                },
             },
         )
         await log_event(db, awb=awb, conversation_id=conversation_id, event_type="opted_out", details={"trigger": "customer_stop", "script": script})
@@ -771,7 +839,7 @@ async def handle_customer_message(
         )
         await log_event(db, awb=awb, conversation_id=conversation_id, event_type="human_takeover", details={"reason": "abusive_customer"})
 
-    elif intent == "asking_discount":
+    elif intent == "asking_discount" or is_asking_discount_message(customer_text):
         reply_text = sanitize_outgoing_reply("", language)  # Uses safe no-discount fallback
 
     elif intent == "off_topic":
@@ -793,7 +861,37 @@ async def handle_customer_message(
         is_no = intent == "confirm_no" or (is_confirmation_no(customer_text) and not is_confirmation_yes(customer_text))
         if not is_no:
             await log_event(db, awb=awb, conversation_id=conversation_id, event_type="outcome_confirmed", details=pending)
-            new_status, _, was_skipped = await _execute_tms_write(db=db, tms=tms, conv_id=conversation_id, awb=awb, outcome=pending)
+            tms_sync_pending = False
+            try:
+                new_status, _, was_skipped = await _execute_tms_write(db=db, tms=tms, conv_id=conversation_id, awb=awb, outcome=pending)
+            except TMSError as exc:
+                if not via_voice:
+                    raise
+                logger.warning("Voice TMS write failed for %s (%s); confirming to customer and retrying in background", awb, exc)
+                new_status = _ACTION_TO_STATUS.get(pending.get("action", ""), "rescheduled")
+                was_skipped = False
+                tms_sync_pending = True
+                await log_event(
+                    db,
+                    awb=awb,
+                    conversation_id=conversation_id,
+                    event_type="tms_write_pending_retry",
+                    details={"action": pending.get("action")},
+                )
+                asyncio.create_task(
+                    _retry_tms_write_background(
+                        db=db,
+                        conv_id=conversation_id,
+                        awb=awb,
+                        outcome=pending,
+                        tms_api_key=conv.get("tms_api_key", ""),
+                    )
+                )
+            if tms_sync_pending:
+                await db["conversations"].update_one(
+                    {"_id": _oid(conversation_id)},
+                    {"$set": {"tms_sync_pending": True, "updated_at": utc_now()}},
+                )
             final_outcome = pending
             new_pending = None
             new_state = "resolved"
@@ -1151,6 +1249,17 @@ async def handle_customer_message(
             else:
                 reply_text = sanitize_outgoing_reply(extracted.get("reply", ""), language)
 
+    brand_cfg = get_brand_config(conv.get("brand"))
+    if new_pending and new_pending.get("action") not in brand_cfg["allowed_actions"]:
+        disallowed = new_pending.get("action")
+        new_pending = None
+        new_state = "awaiting_customer"
+        reply_text = {
+            "hi": "माफ़ कीजिए, इस ब्रांड के ऑर्डर पर यह विकल्प उपलब्ध नहीं है। क्या आप नया डिलीवरी समय या पता बताना चाहेंगे?",
+            "hinglish": "Maafi, is brand ke order par yeh option available nahi hai. Kya aap delivery ka naya time ya address batayenge?",
+            "ta": "மன்னிக்கவும், இந்த பிராண்ட் ஆர்டருக்கு இந்த விருப்பம் இல்லை. வேறு டெலிவரி நேரம் அல்லது முகவரி கூற முடியுமா?",
+        }.get(language, f"Sorry, {disallowed.replace('_', ' ')} is not enabled for this brand. Would you like to reschedule delivery instead?")
+
     prev_agent_msgs = [m["text"] for m in (conv.get("messages") or []) if m.get("sender") == "agent"]
     reply_text = _finalize_customer_reply(reply_text, language, prev_agent_msgs)
 
@@ -1320,6 +1429,145 @@ async def process_due_reminders(
         if replies:
             sent_count += 1
     return sent_count
+
+
+_TWILIO_NOT_CONFIGURED_LOGGED = False
+
+
+async def process_due_voice_calls(
+    *,
+    db: Any,
+    now: Any = None,
+    transport: Any = None,
+) -> int:
+    """
+    Place automatic outbound Twilio voice calls for silent in_progress cases whose
+    voice_scheduled_at timer has elapsed. Idempotent per AWB (at most one auto-call).
+    """
+    global _TWILIO_NOT_CONFIGURED_LOGGED
+    if db is None:
+        return 0
+
+    current_time = now or utc_now()
+    cursor = db["conversations"].find(
+        {
+            "status": "in_progress",
+            "human_takeover": {"$ne": True},
+            "opted_out": {"$ne": True},
+            "voice_status": "scheduled",
+            "voice_call_claimed": {"$ne": True},
+            "voice_scheduled_at": {"$lte": current_time},
+        }
+    )
+
+    docs = []
+    if hasattr(cursor, "__aiter__"):
+        async for doc in cursor:
+            docs.append(doc)
+    elif isinstance(cursor, list):
+        docs = cursor
+
+    if not docs:
+        return 0
+
+    if not is_twilio_configured():
+        if not _TWILIO_NOT_CONFIGURED_LOGGED:
+            logger.warning("Twilio env not configured; skipping automatic outbound voice calls")
+            _TWILIO_NOT_CONFIGURED_LOGGED = True
+        for doc in docs:
+            await db["conversations"].update_one(
+                {"_id": doc["_id"], "voice_status": "scheduled"},
+                {"$set": {"voice_status": "not_configured", "updated_at": current_time}},
+            )
+        return 0
+
+    called_count = 0
+    for doc in docs:
+        awb = doc.get("awb", "")
+        conv_id = str(doc["_id"])
+
+        # Cancel if customer already replied
+        if any(m.get("sender") == "customer" for m in (doc.get("messages") or [])):
+            await db["conversations"].update_one(
+                {"_id": doc["_id"], "voice_status": "scheduled"},
+                {"$set": {"voice_status": "cancelled", "voice_cancelled_reason": "customer_replied", "voice_scheduled_at": None, "updated_at": current_time}},
+            )
+            continue
+
+        to_phone = normalize_e164_phone(doc.get("voice_call_phone"))
+        if not to_phone and doc.get("is_demo_seeded") and settings.demo_call_phone:
+            to_phone = normalize_e164_phone(settings.demo_call_phone)
+        if not to_phone:
+            await db["conversations"].update_one(
+                {"_id": doc["_id"], "voice_status": "scheduled"},
+                {"$set": {"voice_status": "no_phone", "voice_scheduled_at": None, "updated_at": current_time}},
+            )
+            continue
+
+        idem_key = f"voice-{awb}-noreply"
+        existing_called = await db["conversations"].find_one({"voice_idempotency_key": idem_key})
+        if existing_called is not None:
+            await db["conversations"].update_one(
+                {"_id": doc["_id"], "voice_status": "scheduled"},
+                {"$set": {"voice_status": "cancelled", "voice_cancelled_reason": "duplicate_awb", "voice_scheduled_at": None, "updated_at": current_time}},
+            )
+            continue
+
+        claim = await db["conversations"].update_one(
+            {
+                "_id": doc["_id"],
+                "status": "in_progress",
+                "human_takeover": {"$ne": True},
+                "opted_out": {"$ne": True},
+                "voice_status": "scheduled",
+                "voice_call_claimed": {"$ne": True},
+            },
+            {
+                "$set": {
+                    "voice_call_claimed": True,
+                    "voice_idempotency_key": idem_key,
+                    "voice_status": "calling",
+                    "updated_at": current_time,
+                }
+            },
+        )
+        if not getattr(claim, "modified_count", 0):
+            continue
+
+        try:
+            res = await place_twilio_outbound_call(awb=awb, to_phone=to_phone, transport=transport)
+            call_sid = res.get("call_sid", "")
+            phone_last4 = to_phone[-4:]
+            await db["conversations"].update_one(
+                {"_id": doc["_id"]},
+                {
+                    "$set": {
+                        "call_sid": call_sid,
+                        "call_status": "initiated",
+                        "voice_status": "calling",
+                        "call_started_at": current_time,
+                        "call_phone_last4": phone_last4,
+                        "voice_empty_count": 0,
+                        "updated_at": current_time,
+                    }
+                },
+            )
+            await log_event(
+                db,
+                awb=awb,
+                conversation_id=conv_id,
+                event_type="voice_call_initiated",
+                details={"call_sid": call_sid, "phone_last4": phone_last4, "auto": True},
+            )
+            called_count += 1
+        except Exception as exc:
+            logger.warning("Automatic Twilio outbound call failed for %s: %s", awb, exc)
+            await db["conversations"].update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"voice_status": "failed", "call_status": "failed", "updated_at": utc_now()}},
+            )
+
+    return called_count
 
 
 _shared_tms_client: TMSClient | None = None

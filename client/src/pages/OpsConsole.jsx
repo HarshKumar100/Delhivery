@@ -9,6 +9,7 @@ import {
   Hand,
   IndianRupee,
   MessageSquare,
+  PhoneCall,
   RefreshCw,
   Search,
   Send,
@@ -23,6 +24,7 @@ import {
   sendOpsMessage,
   syncNewNdrs,
   triggerHumanTakeover,
+  triggerVoiceCall,
 } from "../api/client";
 
 const STATUS_BADGE = {
@@ -134,6 +136,20 @@ function formatTimelineEvent(ev) {
       return { title: "Ops team took over this chat", sub: null };
     case "ai_resumed":
       return { title: "Handed back to AI agent", sub: null };
+    case "voice_call_scheduled":
+      return {
+        title: "Auto voice call scheduled (if no reply)",
+        sub: d.delay_seconds ? `Triggers after ${d.delay_seconds}s` : null,
+      };
+    case "voice_call_initiated":
+      return {
+        title: d.auto ? "Auto outbound voice call initiated" : "Outbound voice call initiated",
+        sub: d.phone_last4 ? `Phone ending ••••${d.phone_last4}` : null,
+      };
+    case "voice_no_input":
+      return { title: "Voice call ended: no speech input received", sub: null };
+    case "tms_write_pending_retry":
+      return { title: "Confirmed with customer; TMS sync queued for retry", sub: null };
     default:
       return { title: "Activity recorded", sub: null };
   }
@@ -252,6 +268,10 @@ export default function OpsConsole() {
   const [langFilter, setLangFilter] = useState("");
 
   const [opsText, setOpsText] = useState("");
+  const [voicePhone, setVoicePhone] = useState("");
+  const [callingVoice, setCallingVoice] = useState(false);
+  const [voiceCallNotice, setVoiceCallNotice] = useState("");
+  const [voiceCallError, setVoiceCallError] = useState("");
   const [loadingList, setLoadingList] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
   const [error, setError] = useState("");
@@ -347,6 +367,28 @@ export default function OpsConsole() {
       setError(err.response?.data?.error || "Failed to send ops message");
     } finally {
       setBusyAction(false);
+    }
+  };
+
+  const handleStartVoiceCall = async (e) => {
+    e.preventDefault();
+    if (!selectedConv?.awb || callingVoice) return;
+    const phone = voicePhone.trim();
+    setVoiceCallError("");
+    setVoiceCallNotice("");
+    if (!/^\+[1-9]\d{6,14}$/.test(phone)) {
+      setVoiceCallError("Enter a valid E.164 number like +919876543210");
+      return;
+    }
+    setCallingVoice(true);
+    try {
+      const res = await triggerVoiceCall(selectedConv.awb, phone);
+      setVoiceCallNotice(`Call ${res.call_status || "initiated"} (••••${res.call_phone_last4 || phone.slice(-4)})`);
+      await Promise.all([loadDashboard(true), loadSelectedDetail(selectedId)]);
+    } catch (err) {
+      setVoiceCallError(err.response?.data?.error || "Failed to start voice call");
+    } finally {
+      setCallingVoice(false);
     }
   };
 
@@ -605,6 +647,83 @@ export default function OpsConsole() {
                   </button>
                 </div>
 
+                {/* Voice Call Bar */}
+                <div className="px-4 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+                  <form onSubmit={handleStartVoiceCall} className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1">
+                      <PhoneCall className="w-3.5 h-3.5 text-slate-500" />
+                      Voice Call
+                    </span>
+                    <input
+                      type="tel"
+                      value={voicePhone}
+                      onChange={(e) => {
+                        setVoicePhone(e.target.value);
+                        if (voiceCallError) setVoiceCallError("");
+                      }}
+                      placeholder="+91XXXXXXXXXX"
+                      className="w-36 px-2.5 py-1 text-xs bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:border-slate-500 font-mono"
+                    />
+                    <button
+                      type="submit"
+                      disabled={callingVoice}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      <PhoneCall className="w-3 h-3" />
+                      {callingVoice ? "Calling..." : "Call Customer"}
+                    </button>
+                  </form>
+                  <div className="flex items-center gap-2 text-[11px] flex-wrap">
+                    {selectedConv.voice_status === "scheduled" && (
+                      <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 font-medium">
+                        {(() => {
+                          const ms = selectedConv.voice_scheduled_at ? new Date(selectedConv.voice_scheduled_at).getTime() - Date.now() : 0;
+                          return ms > 0 ? `Auto-call in ${Math.ceil(ms / 1000)}s` : "Auto-call scheduled";
+                        })()}
+                      </span>
+                    )}
+                    {selectedConv.voice_status === "calling" && (
+                      <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">
+                        Calling...
+                      </span>
+                    )}
+                    {selectedConv.voice_status === "not_configured" && (
+                      <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 font-medium">
+                        Voice: Not configured
+                      </span>
+                    )}
+                    {selectedConv.call_status && (
+                      <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-medium">
+                        Call: {selectedConv.call_status}
+                      </span>
+                    )}
+                    {selectedConv.call_outcome && (
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+                        Outcome: {selectedConv.call_outcome}
+                      </span>
+                    )}
+                    {selectedConv.tms_sync_pending && (
+                      <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">
+                        TMS sync pending
+                      </span>
+                    )}
+                    {selectedConv.voice_state && (selectedConv.voice_state.date || selectedConv.voice_state.pincode) && (
+                      <span className="px-2 py-0.5 rounded bg-slate-50 text-slate-700 border border-slate-200">
+                        {[
+                          selectedConv.voice_state.address_line,
+                          selectedConv.voice_state.area,
+                          selectedConv.voice_state.city,
+                          selectedConv.voice_state.pincode,
+                          selectedConv.voice_state.date,
+                          selectedConv.voice_state.slot,
+                        ].filter(Boolean).join(" • ")}
+                      </span>
+                    )}
+                    {voiceCallNotice && <span className="text-emerald-700 font-medium">{voiceCallNotice}</span>}
+                    {voiceCallError && <span className="text-red-600 font-medium">{voiceCallError}</span>}
+                  </div>
+                </div>
+
                 <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 bg-slate-50/40">
                   {(selectedConv.messages || []).map((m, idx) => {
                     const isCustomer = m.sender === "customer";
@@ -616,7 +735,7 @@ export default function OpsConsole() {
                       >
                         <span className="text-[10px] font-medium uppercase tracking-wide text-slate-400 mb-0.5 px-1 flex items-center gap-1.5">
                           <span>{m.sender}</span>
-                          {m.via_voice && (
+                          {(m.via_voice || m.channel === "voice") && (
                             <span className="bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded text-[9px] font-semibold">
                               Voice
                             </span>

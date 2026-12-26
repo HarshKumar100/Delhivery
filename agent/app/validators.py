@@ -134,6 +134,16 @@ FORBIDDEN_PROMISE_PATTERNS = [
     r"தள்ளுபடி",
 ]
 
+
+def is_asking_discount_message(text: str | None) -> bool:
+    """Deterministic Python check for discount/refund/cashback requests."""
+    if not text:
+        return False
+    low = text.lower()
+    if any(re.search(pat, low, re.IGNORECASE) for pat in FORBIDDEN_PROMISE_PATTERNS):
+        return True
+    return any(k in low for k in ("kam karo", "paise kam", "chhoot", "sasta", "free me", "free mein"))
+
 HINGLISH_MARKERS = {
     "haan", "han", "hn", "nahi", "nhi", "kal", "parso", "aaj", "subah", "shaam", "dopahar",
     "baje", "chahiye", "chahta", "chahti", "chahte", "bhej", "karo", "karna", "krna", "kya",

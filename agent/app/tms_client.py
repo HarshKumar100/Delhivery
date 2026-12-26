@@ -275,6 +275,24 @@ class TMSClient:
     async def check_pincode(self, pincode: str) -> dict[str, Any]:
         return await self._request("GET", f"/v1/pincodes/{pincode}")
 
+    async def create_sandbox_ndr(
+        self,
+        *,
+        reason_code: str = "CUSTOMER_NOT_REACHABLE",
+        language: str = "hinglish",
+        customer_name: str = "Priya",
+    ) -> dict[str, Any]:
+        """Create a fresh unique NDR in the Delhivery TMS sandbox."""
+        return await self._request(
+            "POST",
+            "/v1/sandbox/ndr",
+            json={
+                "reason_code": reason_code,
+                "language": language,
+                "customer_name": customer_name,
+            },
+        )
+
     # ---- Write endpoints (always idempotent) ----
 
     async def schedule_reattempt(

@@ -5,6 +5,7 @@ import express from "express";
 import { connectDB, isDBConnected } from "./config/db.js";
 import conversationsRouter from "./routes/conversations.js";
 import metricsRouter from "./routes/metrics.js";
+import opsRouter from "./routes/ops.js";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -28,6 +29,7 @@ app.get("/health", (_req, res) => {
 
 app.use("/api/conversations", conversationsRouter);
 app.use("/api/metrics", metricsRouter);
+app.use("/api/ops", opsRouter);
 
 async function startServer() {
   try {
